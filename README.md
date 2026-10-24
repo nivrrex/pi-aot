@@ -110,3 +110,10 @@ Windows 的细节（为什么不用 Visual Studio、8 个构建期坑、验收�
 node probe/startup.js <binary> 10 <agent-dir>    # 启动耗时
 bash probe/clip-e2e.sh   # 剪贴板端到端（需要真实显示会话）
 ```
+
+## License
+
+本仓库的构建脚本、补丁与测试夹具以 [MIT](LICENSE) 发布，Copyright (c) 2026 nivrrex。
+
+Release 里的预编译产物另外包含了 [Pi](https://github.com/earendil-works/pi)（MIT，Copyright Mario Zechner）
+与 [Bun](https://github.com/oven-sh/bun)（MIT）的代码，其版权归各自作者，遵循各自许可证。
