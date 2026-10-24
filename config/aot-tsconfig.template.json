@@ -1,0 +1,15 @@
+{
+  "extends": "__PI_SRC__/tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "lib": ["ES2022"],
+    "types": [],
+    "typeRoots": [],
+    "baseUrl": "__PI_SRC__",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "resolveJsonModule": true,
+    "allowImportingTsExtensions": true
+  },
+  "files": ["__PRELUDE__"]
+}

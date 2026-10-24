@@ -1,0 +1,17 @@
+# build artifacts
+out/
+build-aot-dist/
+build-aot-dist.unpatched/
+logs/
+tmp/
+*.report.json
+*.log
+
+# local config overrides
+
+# node
+node_modules/
+
+# OS
+.DS_Store
+Thumbs.db

@@ -1,0 +1,5 @@
+{
+  "name": "probe-manifest-ext",
+  "version": "0.0.1",
+  "pi": { "extensions": ["./main.ts"] }
+}
