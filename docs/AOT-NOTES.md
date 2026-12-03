@@ -56,7 +56,22 @@ Error [MODULE_NOT_FOUND]: Cannot load '<path>': it isn't in this executable.
 - 替换片段命中次数必须**恰好 1 次**，否则脚本以非零退出（fail-closed），避免上游改动后静默生成未打补丁的产物。
 - Linux 的守卫是 `platform !== "linux" || suffix !== "-x11"`；Windows 是 `platform !== "win32"`（`--platform win32`）。
 
-## 5. 已知限制
+## 5. Windows
+
+- **必须先有 Windows 上的 bun.exe**：`--aot` 不能交叉编译（`error: --aot can't cross-compile`）。
+- 可以不装 Visual Studio：`windows/fetch-msvc.ps1` 从 VS catalog 取 `.vsix`、从 NuGet 取 SDK，
+  拼出 `INCLUDE`/`LIB`；`windows/env-build.ps1` 设置环境；`windows/build-aot-win.ps1` 完成编译。
+- profile 用 `--profile=release`（原生构建），不是 `--profile=windows-x64-release`（后者面向非 Windows 主机）。
+- 插件静态化要带 `--platform win32`，指向 `native/win32/prebuilds/win32-x64/win32-platform.node`。
+- Windows 上产出的 Linux 产物只能是 standalone（非 AOT），因为不能交叉做 AOT。
+
+## 6. 功能补丁：XML 工具调用恢复
+
+AOT 只是编译方式，不改变语义。Pi 0.87.1 自身的缺陷（模型把工具调用输出成正文字 XML 时不识别）需要单独打补丁，
+见 `patches/` 与 README 的「Patches」一节。构建顺序：**先打补丁 → 构建 Pi → 再 AOT 编译**；补丁改的是
+`packages/ai/src/api/openai-completions.ts`，会被打进入 `dist/`，因此 AOT 产物自动带上。
+
+## 7. 已知限制
 
 - 产物体积约为原二进制的 1.5–2 倍（机器码 + 内嵌资源）。
 - 产物把构建路径写进镜像：换输出目录重建，sha256 会变；逐比特复现需要相同的输入与输出路径。

@@ -1,0 +1,488 @@
+diff --git a/packages/ai/src/api/openai-completions.ts b/packages/ai/src/api/openai-completions.ts
+--- a/packages/ai/src/api/openai-completions.ts
++++ b/packages/ai/src/api/openai-completions.ts
+@@ -46,11 +46,13 @@
+ import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
+ import { getSystemMessageText, renderSystemMessageUpdate } from "../utils/text.ts";
+ import {
++	getCurrentTools,
+ 	getDeclaredTools,
+ 	resolveTranscript,
+ 	resolveTranscriptTools,
+ 	type TranscriptContext,
+ } from "../utils/transcript.ts";
++import { recoverXmlToolCalls } from "../utils/xml-tool-calls.ts";
+ import {
+ 	appendGrammarToolInputJsonDelta,
+ 	createGrammarToolInputProperties,
+@@ -694,6 +696,41 @@
+ 			}
+ 			if ((compat.supportsFinishReason && !hasFinishReason) || output.stopReason === "pending") {
+ 				throw new Error("Stream ended without finish_reason");
++			}
++
++			// Some OpenAI-compatible models emit tool calls as XML text instead of native
++			// `tool_calls`. Recover only complete calls to declared tools; leave examples,
++			// unknown tools, and malformed payloads untouched.
++			if (output.stopReason === "stop" && !output.content.some(isToolCallBlock)) {
++				const declaredTools = getCurrentTools(normalizedContext.messages);
++				if (declaredTools.length > 0) {
++					const text = output.content
++						.filter(isTextContentBlock)
++						.map((block) => block.text)
++						.join("\n");
++					const recovered = recoverXmlToolCalls(text, declaredTools);
++					if (recovered) {
++						const nextContent: AssistantMessage["content"] = output.content.filter(
++							(block) => block.type !== "text",
++						);
++						if (recovered.text.length > 0) nextContent.push({ type: "text", text: recovered.text });
++						nextContent.push(...recovered.toolCalls);
++						output.content = nextContent;
++						output.stopReason = "toolUse";
++						for (let index = 0; index < nextContent.length; index++) {
++							const block = nextContent[index];
++							if (block.type !== "toolCall") continue;
++							stream.push({ type: "toolcall_start", contentIndex: index, partial: output });
++							stream.push({
++								type: "toolcall_delta",
++								contentIndex: index,
++								delta: JSON.stringify(block.arguments),
++								partial: output,
++							});
++							stream.push({ type: "toolcall_end", contentIndex: index, toolCall: block, partial: output });
++						}
++					}
++				}
+ 			}
+ 
+ 			stream.push({ type: "done", reason: output.stopReason, message: output });
+diff --git a/packages/ai/src/utils/xml-tool-calls.ts b/packages/ai/src/utils/xml-tool-calls.ts
+new file mode 100644
+--- /dev/null
++++ b/packages/ai/src/utils/xml-tool-calls.ts
+@@ -0,0 +1,165 @@
++import type { JsonObject, JsonValue, Tool, ToolCall } from "../types.ts";
++import { uuidv7 } from "./uuid.ts";
++
++export interface RecoveredXmlToolCalls {
++	text: string;
++	toolCalls: ToolCall[];
++}
++
++function maskLine(line: string): string {
++	return line.replace(/[^\r]/g, " ");
++}
++
++/**
++ * Hide fenced and inline code so XML examples are never treated as executable calls.
++ * The masked text has the same length as the input, which lets callers map matches back.
++ */
++function maskCode(text: string): string {
++	const lines = text.split("\n");
++	let fence: { char: string; length: number } | undefined;
++	return lines
++		.map((line) => {
++			const content = line.replace(/^\s{0,3}/, "");
++			if (!fence) {
++				const match = /^(`{3,}|~{3,})/.exec(content);
++				if (match) {
++					fence = { char: match[1][0], length: match[1].length };
++					return maskLine(line);
++				}
++				return line.replace(/`[^`]*`/g, (span) => " ".repeat(span.length));
++			}
++			const match = /^(`{3,}|~{3,})/.exec(content);
++			if (match && match[1][0] === fence.char && match[1].length >= fence.length) {
++				fence = undefined;
++			}
++			return maskLine(line);
++		})
++		.join("\n");
++}
++
++function getAttribute(attributes: string, name: string): string | undefined {
++	const match = new RegExp(`\\b${name}\\s*=\\s*(["'])([\\s\\S]*?)\\1`, "i").exec(attributes);
++	return match?.[2];
++}
++
++function decodeXmlEntities(value: string): string {
++	const entities: Record<string, string> = {
++		lt: "<",
++		gt: ">",
++		amp: "&",
++		quot: '"',
++		apos: "'",
++	};
++	return value.replace(/&(lt|gt|amp|quot|apos);/g, (_match, entity: string) => entities[entity] ?? _match);
++}
++
++interface JsonSchema {
++	type?: string | string[];
++	properties?: Record<string, JsonSchema>;
++	anyOf?: JsonSchema[];
++	oneOf?: JsonSchema[];
++	allOf?: JsonSchema[];
++}
++
++function getSchemaTypes(schema: JsonSchema | undefined): string[] {
++	if (!schema) return [];
++	if (typeof schema.type === "string") return [schema.type];
++	if (Array.isArray(schema.type)) return schema.type;
++	const nested = [...(schema.anyOf ?? []), ...(schema.oneOf ?? []), ...(schema.allOf ?? [])];
++	return nested.flatMap(getSchemaTypes);
++}
++
++function getParameterSchema(tool: Tool | undefined, name: string): JsonSchema | undefined {
++	const schema = tool?.parameters as unknown as JsonSchema | undefined;
++	return schema?.properties?.[name];
++}
++
++function parseParameterValue(raw: string, schema: JsonSchema | undefined): JsonValue | undefined {
++	const value = decodeXmlEntities(raw);
++	const trimmed = value.trim();
++	const types = getSchemaTypes(schema);
++	if (types.includes("string")) return value;
++	if (types.includes("object") || types.includes("array")) {
++		try {
++			return JSON.parse(trimmed) as JsonValue;
++		} catch {
++			return undefined;
++		}
++	}
++	if (types.includes("number") || types.includes("integer") || types.includes("boolean") || types.includes("null")) {
++		if (trimmed === "true" || trimmed === "false" || trimmed === "null") {
++			return JSON.parse(trimmed) as JsonValue;
++		}
++		if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(trimmed)) {
++			const number = Number(trimmed);
++			if (Number.isFinite(number)) return number;
++		}
++	}
++	return value;
++}
++
++/**
++ * Recover complete XML tool calls emitted as plain assistant text.
++ *
++ * This is intentionally fail-closed: unknown tools, malformed JSON parameters,
++ * incomplete invokes, and XML inside code fences leave the text untouched.
++ */
++export function recoverXmlToolCalls(text: string, tools: readonly Tool[]): RecoveredXmlToolCalls | undefined {
++	if (!/<invoke\b/i.test(text)) return undefined;
++	const normalized = text.replace(/([<>]\/?)([｜|]DSML[｜|])(?=\/?[a-z])/gi, "$1");
++	const searchable = maskCode(normalized);
++	const toolsByName = new Map(tools.map((tool) => [tool.name, tool]));
++	const invokePattern = /<invoke\b([^>]*)>([\s\S]*?)<\/invoke\s*>/gi;
++	const parameterPattern = /<parameter\b([^>]*)>([\s\S]*?)<\/parameter\s*>/gi;
++	const selfClosingParameterPattern = /<parameter\b([^>]*)\/\s*>/gi;
++	const ranges: Array<{ start: number; end: number }> = [];
++	const toolCalls: ToolCall[] = [];
++
++	for (const match of searchable.matchAll(invokePattern)) {
++		const start = match.index;
++		if (start === undefined) return undefined;
++		const end = start + match[0].length;
++		const toolName = getAttribute(match[1], "name");
++		const tool = toolName ? toolsByName.get(toolName) : undefined;
++		if (!toolName || !tool) return undefined;
++		const args: JsonObject = {};
++		const body = match[2];
++		const parameterRanges: Array<{ start: number; end: number }> = [];
++		for (const parameter of body.matchAll(parameterPattern)) {
++			const parameterName = getAttribute(parameter[1], "name");
++			if (!parameterName || parameter.index === undefined) return undefined;
++			const value = parseParameterValue(parameter[2], getParameterSchema(tool, parameterName));
++			if (value === undefined) return undefined;
++			args[parameterName] = value;
++			parameterRanges.push({ start: parameter.index, end: parameter.index + parameter[0].length });
++		}
++		for (const parameter of body.matchAll(selfClosingParameterPattern)) {
++			const parameterName = getAttribute(parameter[1], "name");
++			if (!parameterName || parameter.index === undefined) return undefined;
++			args[parameterName] = "";
++			parameterRanges.push({ start: parameter.index, end: parameter.index + parameter[0].length });
++		}
++		parameterRanges.sort((left, right) => left.start - right.start);
++		let parameterCursor = 0;
++		for (const range of parameterRanges) {
++			if (body.slice(parameterCursor, range.start).trim().length > 0) return undefined;
++			parameterCursor = range.end;
++		}
++		if (body.slice(parameterCursor).trim().length > 0) return undefined;
++		const openingParameters = body.match(/<parameter\b/gi)?.length ?? 0;
++		if (openingParameters !== parameterRanges.length) return undefined;
++		ranges.push({ start, end });
++		toolCalls.push({ type: "toolCall", id: `xml_${uuidv7()}`, name: toolName, arguments: args });
++	}
++
++	const openingInvokes = searchable.match(/<invoke\b/gi)?.length ?? 0;
++	if (toolCalls.length === 0 || openingInvokes !== toolCalls.length) return undefined;
++	let remaining = "";
++	let cursor = 0;
++	for (const range of ranges) {
++		remaining += normalized.slice(cursor, range.start);
++		cursor = range.end;
++	}
++	remaining += normalized.slice(cursor);
++	return { text: remaining.trim(), toolCalls };
++}
+diff --git a/packages/ai/test/xml-tool-calls.test.ts b/packages/ai/test/xml-tool-calls.test.ts
+new file mode 100644
+--- /dev/null
++++ b/packages/ai/test/xml-tool-calls.test.ts
+@@ -0,0 +1,100 @@
++import { Type } from "typebox";
++import { describe, expect, it } from "vitest";
++import type { Tool } from "../src/types.ts";
++import { recoverXmlToolCalls } from "../src/utils/xml-tool-calls.ts";
++
++const invoke = (name: string, body: string) => `\x3cinvoke name="${name}"\x3e${body}\x3c/invoke\x3e`;
++const param = (name: string, value: string) => `\x3cparameter name="${name}"\x3e${value}\x3c/parameter\x3e`;
++const dsml = "\uFF5CDSML\uFF5C";
++
++const tools: Tool[] = [
++	{
++		name: "bash",
++		description: "Run a command",
++		parameters: Type.Object({ command: Type.String(), timeout: Type.Optional(Type.Number()) }),
++	},
++	{
++		name: "write",
++		description: "Write a file",
++		parameters: Type.Object({ path: Type.String(), content: Type.String() }),
++	},
++	{
++		name: "edit",
++		description: "Edit a file",
++		parameters: Type.Object({ edits: Type.Array(Type.Object({ oldText: Type.String(), newText: Type.String() })) }),
++	},
++];
++
++describe("recoverXmlToolCalls", () => {
++	it("recovers a complete invoke and keeps surrounding text", () => {
++		const xml = invoke("bash", param("command", "echo ok") + param("timeout", "400"));
++		const result = recoverXmlToolCalls(`Run this:\n${xml}`, tools);
++
++		expect(result?.text).toBe("Run this:");
++		expect(result?.toolCalls).toHaveLength(1);
++		expect(result?.toolCalls[0]).toMatchObject({
++			type: "toolCall",
++			name: "bash",
++			arguments: { command: "echo ok", timeout: 400 },
++		});
++	});
++
++	it("normalizes DSML tag markers", () => {
++		const xml = `\x3cinvoke name="bash"\x3e\x3c${dsml}parameter name="command" string="true"\x3eecho ok\x3c/${dsml}parameter\x3e\x3c/${dsml}invoke\x3e`;
++		const result = recoverXmlToolCalls(xml, tools);
++
++		expect(result?.toolCalls[0]?.arguments).toEqual({ command: "echo ok" });
++	});
++
++	it("recovers multiple invokes in order", () => {
++		const xml = [invoke("bash", param("command", "echo one")), invoke("bash", param("command", "echo two"))].join(
++			"\n",
++		);
++		const result = recoverXmlToolCalls(xml, tools);
++
++		expect(result?.toolCalls.map((call) => call.arguments.command)).toEqual(["echo one", "echo two"]);
++	});
++
++	it("parses JSON only for object and array parameters", () => {
++		const edits = JSON.stringify([{ oldText: "a", newText: "b" }]);
++		const xml = invoke("edit", param("edits", edits));
++		const result = recoverXmlToolCalls(xml, tools);
++
++		expect(result?.toolCalls[0]?.arguments).toEqual({ edits: [{ oldText: "a", newText: "b" }] });
++	});
++
++	it("keeps JSON-looking string parameters as strings", () => {
++		const xml = invoke("write", param("path", "out.json") + param("content", '{"ok":true}'));
++		const result = recoverXmlToolCalls(xml, tools);
++
++		expect(result?.toolCalls[0]?.arguments).toEqual({ path: "out.json", content: '{"ok":true}' });
++	});
++
++	it("ignores XML inside fenced and inline code", () => {
++		const xml = invoke("bash", param("command", "echo nope"));
++		const text = ["Example:", "```xml", xml, "```", `Inline \`${xml}\``].join("\n");
++
++		expect(recoverXmlToolCalls(text, tools)).toBeUndefined();
++	});
++
++	it("rejects unknown tools", () => {
++		expect(recoverXmlToolCalls(invoke("missing", param("command", "echo nope")), tools)).toBeUndefined();
++	});
++
++	it("rejects malformed JSON parameters", () => {
++		const xml = invoke("edit", param("edits", "{bad json}"));
++		expect(recoverXmlToolCalls(xml, tools)).toBeUndefined();
++	});
++
++	it("rejects incomplete invokes", () => {
++		const xml = `\x3cinvoke name="bash"\x3e${param("command", "echo ok")}`;
++		expect(recoverXmlToolCalls(xml, tools)).toBeUndefined();
++	});
++
++	it("supports self-closing parameters", () => {
++		const xml = `\x3cinvoke name="bash"\x3e\x3cparameter name="command" /\x3e\x3c/invoke\x3e`;
++		const result = recoverXmlToolCalls(xml, tools);
++
++		expect(result?.toolCalls[0]?.arguments).toEqual({ command: "" });
++	});
++});
+diff --git a/packages/ai/test/openai-completions-xml-tool-calls.test.ts b/packages/ai/test/openai-completions-xml-tool-calls.test.ts
+new file mode 100644
+--- /dev/null
++++ b/packages/ai/test/openai-completions-xml-tool-calls.test.ts
+@@ -0,0 +1,149 @@
++import { Type } from "typebox";
++import { beforeEach, describe, expect, it, vi } from "vitest";
++import { streamSimple } from "../src/api/openai-completions.ts";
++import type { Model, Tool } from "../src/types.ts";
++import { normalizeContext } from "../src/utils/transcript.ts";
++
++const mockState = vi.hoisted(() => ({ chunks: [] as unknown[] }));
++
++vi.mock("openai", () => {
++	class FakeOpenAI {
++		chat = {
++			completions: {
++				create: () => {
++					const chunks = mockState.chunks;
++					const stream = {
++						async *[Symbol.asyncIterator]() {
++							for (const chunk of chunks) yield chunk;
++						},
++					};
++					const promise = Promise.resolve(stream) as Promise<typeof stream> & {
++						withResponse: () => Promise<{
++							data: typeof stream;
++							response: { status: number; headers: Headers };
++						}>;
++					};
++					promise.withResponse = async () => ({ data: stream, response: { status: 200, headers: new Headers() } });
++					return promise;
++				},
++			},
++		};
++	}
++	return { default: FakeOpenAI };
++});
++
++const model: Model<"openai-completions"> = {
++	id: "test-model",
++	name: "Test Model",
++	api: "openai-completions",
++	provider: "local-vllm",
++	baseUrl: "http://localhost:8000/v1",
++	reasoning: false,
++	input: ["text"],
++	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
++	contextWindow: 128_000,
++	maxTokens: 4096,
++};
++
++const bashTool: Tool = {
++	name: "bash",
++	description: "Run a command",
++	parameters: Type.Object({ command: Type.String(), timeout: Type.Optional(Type.Number()) }),
++};
++
++const invoke = (name: string, body: string) => `\x3cinvoke name="${name}"\x3e${body}\x3c/invoke\x3e`;
++const param = (name: string, value: string) => `\x3cparameter name="${name}"\x3e${value}\x3c/parameter\x3e`;
++
++function textChunks(text: string): unknown[] {
++	return [
++		{ id: "chatcmpl-xml", choices: [{ index: 0, delta: { content: text }, finish_reason: null }] },
++		{ id: "chatcmpl-xml", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
++	];
++}
++
++describe("openai-completions XML tool-call recovery", () => {
++	beforeEach(() => {
++		mockState.chunks = [];
++	});
++
++	it("converts complete XML tool calls into native tool calls", async () => {
++		const xml = invoke("bash", param("command", "echo ok") + param("timeout", "400"));
++		mockState.chunks = textChunks(`Run this:\n${xml}`);
++		const context = normalizeContext({
++			messages: [{ role: "user", content: "Run echo ok", timestamp: 1 }],
++			tools: [bashTool],
++		});
++		const stream = streamSimple(model, context, { apiKey: "test" });
++		const events: string[] = [];
++		for await (const event of stream) events.push(event.type);
++		const message = await stream.result();
++
++		expect(message.stopReason).toBe("toolUse");
++		expect(message.content).toEqual([
++			{ type: "text", text: "Run this:" },
++			expect.objectContaining({ type: "toolCall", name: "bash", arguments: { command: "echo ok", timeout: 400 } }),
++		]);
++		expect(events).toContain("toolcall_start");
++		expect(events).toContain("toolcall_delta");
++		expect(events).toContain("toolcall_end");
++	});
++
++	it("leaves XML examples in code fences as text", async () => {
++		const xml = invoke("bash", param("command", "echo nope"));
++		mockState.chunks = textChunks(`Example:\n\`\`\`xml\n${xml}\n\`\`\``);
++		const context = normalizeContext({
++			messages: [{ role: "user", content: "Show an example", timestamp: 1 }],
++			tools: [bashTool],
++		});
++		const message = await streamSimple(model, context, { apiKey: "test" }).result();
++
++		expect(message.stopReason).toBe("stop");
++		expect(message.content).toEqual([{ type: "text", text: `Example:\n\`\`\`xml\n${xml}\n\`\`\`` }]);
++	});
++
++	it("does not recover XML when no tools are declared", async () => {
++		const xml = invoke("bash", param("command", "echo ok"));
++		mockState.chunks = textChunks(xml);
++		const context = normalizeContext({ messages: [{ role: "user", content: "hello", timestamp: 1 }] });
++		const message = await streamSimple(model, context, { apiKey: "test" }).result();
++
++		expect(message.stopReason).toBe("stop");
++		expect(message.content).toEqual([{ type: "text", text: xml }]);
++	});
++
++	it("prefers native tool calls over XML recovery", async () => {
++		const xml = invoke("bash", param("command", "echo xml"));
++		mockState.chunks = [
++			{
++				id: "chatcmpl-native",
++				choices: [
++					{
++						index: 0,
++						delta: {
++							content: xml,
++							tool_calls: [
++								{
++									index: 0,
++									id: "call_native",
++									type: "function",
++									function: { name: "bash", arguments: '{"command":"echo native"}' },
++								},
++							],
++						},
++						finish_reason: "tool_calls",
++					},
++				],
++			},
++		];
++		const context = normalizeContext({
++			messages: [{ role: "user", content: "Run echo native", timestamp: 1 }],
++			tools: [bashTool],
++		});
++		const message = await streamSimple(model, context, { apiKey: "test" }).result();
++
++		expect(message.stopReason).toBe("toolUse");
++		expect(message.content.filter((block) => block.type === "toolCall")).toEqual([
++			{ type: "toolCall", id: "call_native", name: "bash", arguments: { command: "echo native" } },
++		]);
++	});
++});

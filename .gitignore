@@ -15,3 +15,11 @@ node_modules/
 # OS
 .DS_Store
 Thumbs.db
+# Pi 上游源码（按 commit 拉取，不入库）
+pi-src/
+
+# probe 运行期残留
+probe/agent/sessions/
+probe/agent/bin/
+probe/agent/auth.json
+probe/agent/cache/

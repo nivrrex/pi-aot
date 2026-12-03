@@ -18,6 +18,7 @@ AOT 产物把 TypeScript 预编译成机器码：启动更快、常驻内存更�
 - **产物切换与观察**：`aot-switch.sh` / `aot-rollback.sh` 软链切换（默认 dry-run）、
   `aot-observe.sh` 采集退出码/信号/峰值 RSS/stderr。
 - **测试夹具**：`probe/` 提供启动耗时、RSS 曲线、长会话、假 OpenAI provider、剪贴板端到端、UI 通道。
+- **功能补丁**：`patches/` 提供 Pi 0.87.1 的 XML 工具调用恢复补丁（见「Patches」）。
 
 ## Requirements
 
@@ -101,7 +102,42 @@ Windows 的细节（为什么不用 Visual Studio、8 个构建期坑、验收�
 | `config/` | AOT 用的 tsconfig 模板与类型垫片 |
 | `probe/` | 测试夹具（启动、RSS、往返、假 provider、剪贴板、UI） |
 | `windows/` | Windows 构建链（取工具链、环境变量、编译、实测记录） |
+| `patches/` | Pi 0.87.1 的功能补丁（XML 工具调用恢复）与覆盖源码 |
 | `docs/AOT-NOTES.md` | AOT 生效判定、类型适配、原生插件原理、限制 |
+| `CHANGELOG.md` | 决策、接口变更、限制与失败尝试 |
+
+## Patches
+
+### `patches/pi-agent-0.87.1-xml-tool-call-recovery.patch`
+
+**问题**：OpenAI-compatible 模型（例如部分国产模型的推理端点）有时把工具调用输出成正文 XML
+（`<invoke name="bash"><parameter name="command">…</parameter></invoke>`）而不是原生 `tool_calls`。
+Pi 0.87.1 只认结构化 `tool_calls`，于是把这段当普通文本、`stopReason=stop`，上层看到"没有工具调用、
+没有进展"就停止了自动续跑。
+
+**修复**：在 `packages/ai/src/api/openai-completions.ts` 的流结束处增加恢复逻辑——当响应是 `stop`、
+没有原生 toolCall、且上下文声明了工具时，解析完整 XML 调用并转成原生 `ToolCall`，`stopReason` 改为
+`toolUse`，同时补齐 `toolcall_start/delta/end` 流事件。
+
+**安全边界（fail-closed）**：以下情况一律不恢复，按原文本处理——代码块内（fenced 或 inline）的 XML、
+未在当前上下文声明的工具、不完整的 `invoke`、参数缺名或参数之间有额外文本、object/array 参数不是合法
+JSON、已有原生 `toolCall`。字符串参数即使内容看起来像 JSON 也保持字符串。另支持 `｜DSML｜` 变体前缀。
+
+**应用**：
+
+```bash
+cd pi-src                       # 0.87.1，基线 commit f07218c
+git apply --check <repo>/patches/pi-agent-0.87.1-xml-tool-call-recovery.patch
+git apply         <repo>/patches/pi-agent-0.87.1-xml-tool-call-recovery.patch
+npm ci --ignore-scripts && npm run build:offline
+```
+
+`patches/src/` 保存补丁覆盖的四个文件，便于核对；`patches/PATCH_NOTES.md` 是原始说明。
+补丁在上游干净基线上 `git apply --check` 通过，可用 `git apply --reverse --check` 确认已应用的树一致。
+
+**验证**（本仓库实测，2026-12）：用一个返回正文 XML 的假 OpenAI 服务跑 `pi -p ... --tools bash`，
+第二轮请求里出现 `tool_calls[0].function.name = "bash"`（id 形如 `xml_…`）与工具结果
+`XML_RECOVERED_AOT_OK`；把同一段 XML 放进 ```xml 代码块后，只有 1 次请求、没有 tool_call。
 
 ## Testing
 

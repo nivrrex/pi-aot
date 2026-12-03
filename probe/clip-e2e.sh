@@ -65,14 +65,20 @@ STUB
 *) echo "未知 backend: $BACKEND"; exit 1 ;;
 esac
 
+# 上一次运行留下的 xclip owner 会占着 selection，导致新写入的内容读不到（本机实测过）。
+cleanup_xclip_owners() {
+	for pid in $(pgrep -x xclip 2>/dev/null); do kill "$pid" 2>/dev/null; done
+	sleep 0.2
+}
+
 case "$MODE" in
 image)
 	[ -f "$KNOWN_PNG" ] || { echo "缺少 $KNOWN_PNG"; exit 1; }
 	want=$(sha256sum "$KNOWN_PNG" | cut -d' ' -f1)
 	case "$BACKEND" in
-	xclip) "$XCLIP" -selection clipboard -t image/png -i "$KNOWN_PNG" || exit 1 ;;
+	xclip) cleanup_xclip_owners; "$XCLIP" -selection clipboard -t image/png -i "$KNOWN_PNG" || exit 1 ;;
 	wl)    mkdir -p "$TMP/wldata/type-image"; cp "$KNOWN_PNG" "$TMP/wldata/type-image/png" ;;
-	native) "$XCLIP" -selection clipboard -t image/png -i "$KNOWN_PNG" || exit 1 ;;
+	native) cleanup_xclip_owners; "$XCLIP" -selection clipboard -t image/png -i "$KNOWN_PNG" || exit 1 ;;
 	esac
 	;;
 text)
