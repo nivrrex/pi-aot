@@ -147,6 +147,17 @@ node probe/startup.js <binary> 10 <agent-dir>    # 启动耗时
 bash probe/clip-e2e.sh   # 剪贴板端到端（需要真实显示会话）
 ```
 
+## Release
+
+`v0.87.1`：`pi-aot-0.87.1-linux-x64.tar.gz` 与 `pi-aot-0.87.1-windows-x64.zip`（均含 XML 工具调用恢复补丁）。
+
+| 资产 | SHA-256 |
+|---|---|
+| `pi-aot-0.87.1-linux-x64.tar.gz` | `f1a34a2a4e07fbc837aa8a8a8063b0a8264c2e09a51359cb219e2657710a7c0b` |
+| `pi-aot-0.87.1-windows-x64.zip` | `d9e8aa0dae43f827dac1e962629fab59c54c4237d65862400bbf538c9a0ecb61` |
+
+容器内 `*.sha256` 可校验二进制本身；Linux 包解包后 `./pi --version` 应为 `0.87.1`。
+
 ## License
 
 本仓库的构建脚本、补丁与测试夹具以 [MIT](LICENSE) 发布，Copyright (c) 2026 nivrrex。
