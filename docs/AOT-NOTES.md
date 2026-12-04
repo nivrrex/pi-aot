@@ -82,6 +82,10 @@ AOT 只是编译方式，不改变语义。Pi 0.87.1 自身的缺陷（模型把
 
 AOT 产物与该标签无关：AOT 只改变编译方式，thinking 块在 content 里原样保留（补丁只重排 text 与 toolCall）。
 
+复核方法（可直接复用）：同一个假 provider 输入分别喂给 `out/aot/pi` 与 `out/aot/pi.unpatched`，
+比对落盘会话里的 thinking 原文。实测两版逐字相同，且补丁恢复分支只在「`stopReason=stop` 且无 toolCall」
+时执行，带原生 toolCall 的消息不会被触碰。
+
 ## 8. 已知限制
 
 - 产物体积约为原二进制的 1.5–2 倍（机器码 + 内嵌资源）。

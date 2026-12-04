@@ -5,6 +5,21 @@
 
 ## [Unreleased]
 
+### 2026-12-05 复核：thinking 出现 `" "` 与 XML 补丁无关
+
+- [已验证事实] 目标机会话（`deepseek/deepseek-v4.1-flash`，1360 个 thinking 块）中共 14 个引号型 thinking
+  （`" "`），全部落在 2026-12-04 22:59–23:11；同会话另一模型 `hungerg-free` 1073 块、0 异常。
+- [已验证事实] 这 14 条消息全部带**原生** `toolCall`、`stopReason=toolUse`、`xml_` 前缀 id 为 0 个，
+  即补丁的恢复分支一次都没执行（其条件是 `stopReason=stop` 且无 toolCall）。
+- [已验证事实] A/B 对照（同一假 provider 输入，`out/aot/pi` 与 `out/aot/pi.unpatched`）：两版落盘的 thinking
+  逐字相同，均为 `"\" \"\n\nNeed debug normalize. More text.\n\nLet's write concise but detailed."`。
+- [已验证事实] 恢复路径真正触发时（`toolCall: xml_… bash`）thinking 仍完整保留，未被清空或改写。
+- [已验证事实] 该模型 179 个 thinking 块中，长度 ≤6 的 27 个（`" "`×14、空串×10、`" " "`×2、`" " >`×1）；
+  120 个长块（>200 字）无一以引号结尾，所以不是"末尾引号被吃掉"，而是模型流式 reasoning 里的碎片。
+- [接口变更] 新增 `probe/inspect-thinking.mjs`：按「正常 / 空白 / 引号」分类统计会话 thinking 并给样例，
+  用于快速判断标签异常来自模型输出还是渲染层。
+
+
 ### 2026-12-03 XML 工具调用恢复补丁并入构建链
 
 - [接口变更] 新增 `patches/pi-agent-0.87.1-xml-tool-call-recovery.patch`：OpenAI-compatible 模型把工具调用
