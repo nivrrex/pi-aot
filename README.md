@@ -100,7 +100,7 @@ Windows 的细节（为什么不用 Visual Studio、8 个构建期坑、验收�
 | `aot-patch-native.mjs` | 原生插件静态化补丁（`--platform linux\|win32`） |
 | `aot.env` | 构建配置（见上表） |
 | `config/` | AOT 用的 tsconfig 模板与类型垫片 |
-| `probe/` | 测试夹具（启动、RSS、往返、假 provider、剪贴板、UI） |
+| `probe/` | 测试夹具（启动、RSS、往返、假 provider、剪贴板、UI）与 `inspect-thinking.mjs`（会话 thinking 体检） |
 | `windows/` | Windows 构建链（取工具链、环境变量、编译、实测记录） |
 | `patches/` | Pi 0.87.1 的功能补丁（XML 工具调用恢复）与覆盖源码 |
 | `docs/AOT-NOTES.md` | AOT 生效判定、类型适配、原生插件原理、限制 |

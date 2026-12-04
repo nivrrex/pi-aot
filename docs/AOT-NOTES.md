@@ -71,7 +71,18 @@ AOT 只是编译方式，不改变语义。Pi 0.87.1 自身的缺陷（模型把
 见 `patches/` 与 README 的「Patches」一节。构建顺序：**先打补丁 → 构建 Pi → 再 AOT 编译**；补丁改的是
 `packages/ai/src/api/openai-completions.ts`，会被打进入 `dist/`，因此 AOT 产物自动带上。
 
-## 7. 已知限制
+## 7. 排查「Thought 标签异常」
+
+`+ Thought: …` 这一行是扩展（`pi-ai-summary`）按 thinking 文本的**首个可见行**拼出来的，Pure Pi 内核不生成。
+它不会给 preview 加引号，所以出现 `+ Thought: " "` 说明模型输出的 thinking 原文里就是 `" "`。
+
+- 空白 thinking（含 54 个只有零宽/全角空格的）会退化为 `+ Thought`，属正常。
+- 想确认某次会话的成因：`node probe/inspect-thinking.mjs [sessions 目录] [--json]`，
+  它按「正常 / 空白 / 引号」分类统计并给出样例文件名，可直接判断问题在模型输出还是渲染层。
+
+AOT 产物与该标签无关：AOT 只改变编译方式，thinking 块在 content 里原样保留（补丁只重排 text 与 toolCall）。
+
+## 8. 已知限制
 
 - 产物体积约为原二进制的 1.5–2 倍（机器码 + 内嵌资源）。
 - 产物把构建路径写进镜像：换输出目录重建，sha256 会变；逐比特复现需要相同的输入与输出路径。
